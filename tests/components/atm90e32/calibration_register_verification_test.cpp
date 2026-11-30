@@ -35,6 +35,8 @@ namespace esphome::atm90e32 {
 
 namespace fs = std::filesystem;
 
+ESPHOME_LOG_TAG(SPI_TEST_TAG, "spi");
+
 template<typename F> static std::string capture_calibration_logs(F action) {
   const auto previous_baud_rate = logger::global_logger->get_baud_rate();
   ::testing::internal::CaptureStdout();
@@ -48,6 +50,14 @@ class CalibrationRegisterDelegate final : public spi::SPIDelegate {
  public:
   explicit CalibrationRegisterDelegate(const ATM90E32Component &component) : component_(component) {
     this->registers_[ATM90E32_REGISTER_METEREN] = 1;
+  }
+
+  void begin_transaction() override {
+    if (this->log_transactions_) {
+      // ESP8266 logs at this point. Use the host build's maximum log level.
+      ESPHOME_LOG_(ESPHOME_LOG_LEVEL, SPI_TEST_TAG, "Starting SPI transaction");
+    }
+    SPIDelegate::begin_transaction();
   }
 
   uint8_t transfer(uint8_t) override { return 0; }
@@ -120,6 +130,7 @@ class CalibrationRegisterDelegate final : public spi::SPIDelegate {
   void corrupt_calibration_writes(bool corrupt = true) { this->corrupt_calibration_writes_ = corrupt; }
   void miss_next_address(uint16_t address) { this->missed_address_ = address; }
   void corrupt_read(uint16_t address) { this->corrupt_read_address_ = address; }
+  void log_transactions() { this->log_transactions_ = true; }
   void set_register(uint16_t address, uint16_t value) { this->registers_[address] = value; }
   void unstable_last_spi(bool unstable = true) { this->unstable_last_spi_ = unstable; }
   unsigned read_count(uint16_t address) const { return this->read_counts_[address]; }
@@ -142,6 +153,7 @@ class CalibrationRegisterDelegate final : public spi::SPIDelegate {
   std::array<uint16_t, 1024> registers_{};
   std::array<unsigned, 1024> read_counts_{};
   bool unstable_last_spi_{false};
+  bool log_transactions_{false};
   uint8_t drop_calibration_writes_{0};
   bool corrupt_calibration_writes_{false};
   uint16_t corrupt_read_address_{0xFFFF};
@@ -551,7 +563,7 @@ TEST(ATM90E32Measurements, AccumulatesOnlyVerifiedReadClearEnergy) {
         EXPECT_FLOAT_EQ(reading, 65535 * (10.0f / 3200.0f));
       }
       EXPECT_EQ(access.delegate.read_count(address), 1);
-      EXPECT_EQ(access.delegate.read_count(ATM90E32_REGISTER_LASTSPIDATA), 1);
+      EXPECT_EQ(access.delegate.read_count(ATM90E32_REGISTER_LASTSPIDATA), 2);
       EXPECT_EQ(access.component.status_has_warning(), corrupt);
       access.delegate.corrupt_read(0xFFFF);
       EXPECT_FLOAT_EQ(access.energy(reverse), corrupt ? 0.0f : 65535 * (10.0f / 3200.0f));
@@ -563,8 +575,8 @@ TEST(ATM90E32Measurements, MissedEnergyAddressPreservesTheDeltaForTheNextPoll) {
   for (const bool reverse : {false, true}) {
     Access access;
     const uint16_t address = reverse ? ATM90E32_REGISTER_ANENERGY : ATM90E32_REGISTER_APENERGY;
-    access.delegate.set_register(ATM90E32_REGISTER_URMS, 12000);
-    ASSERT_EQ(access.read16(ATM90E32_REGISTER_URMS), 12000);
+    access.delegate.set_register(ATM90E32_REGISTER_URMS, 0xFFFF);
+    ASSERT_EQ(access.read16(ATM90E32_REGISTER_URMS), 0xFFFF);
     access.delegate.set_register(address, 32);
     access.delegate.miss_next_address(address);
 
@@ -576,14 +588,45 @@ TEST(ATM90E32Measurements, MissedEnergyAddressPreservesTheDeltaForTheNextPoll) {
   }
 }
 
-TEST(ATM90E32Measurements, DiscardsEnergyWhenLastSpiIsUnstable) {
+TEST(ATM90E32Measurements, LeavesEnergyPendingWhenLastSpiDataCannotBePrimed) {
   Access access;
   access.delegate.set_register(ATM90E32_REGISTER_APENERGY, 100);
   access.delegate.unstable_last_spi();
   EXPECT_TRUE(std::isnan(access.energy(false)));
   EXPECT_TRUE(access.component.status_has_warning());
-  EXPECT_EQ(access.delegate.read_count(ATM90E32_REGISTER_APENERGY), 1);
+  EXPECT_EQ(access.delegate.read_count(ATM90E32_REGISTER_APENERGY), 0);
   EXPECT_EQ(access.delegate.read_count(ATM90E32_REGISTER_LASTSPIDATA), 1);
+  access.delegate.unstable_last_spi(false);
+  EXPECT_FLOAT_EQ(access.energy(false), 100 * (10.0f / 3200.0f));
+}
+
+TEST(ATM90E32Measurements, BackendLogsCannotInterruptEnergyValidation) {
+  Access access;
+  logger::Logger callback_logger(0);
+  auto *previous_logger = logger::global_logger;
+  callback_logger.pre_setup();
+  callback_logger.set_log_level(ESPHOME_LOG_LEVEL);
+  struct Context {
+    Access &access;
+    unsigned calls{0};
+  } context{access};
+  callback_logger.add_log_callback(&context, [](void *instance, uint8_t, const char *tag, const char *, size_t) {
+    if (StringRef(tag) == "spi") {
+      auto &context = *static_cast<Context *>(instance);
+      ++context.calls;
+      context.access.read16(ATM90E32_REGISTER_URMS);
+    }
+  });
+  access.delegate.log_transactions();
+  access.delegate.set_register(ATM90E32_REGISTER_URMS, 12000);
+  access.delegate.set_register(ATM90E32_REGISTER_APENERGY, 100);
+  EXPECT_FLOAT_EQ(access.energy(false), 100 * (10.0f / 3200.0f));
+  EXPECT_EQ(access.delegate.read_count(ATM90E32_REGISTER_APENERGY), 1);
+  EXPECT_EQ(context.calls, 0U);
+
+  access.read16(ATM90E32_REGISTER_URMS);
+  logger::global_logger = previous_logger;
+  EXPECT_EQ(context.calls, 1U);
 }
 
 TEST(ATM90E32Measurements, CapturesEnergyBeforeLoggingCallbacksReadOtherRegisters) {
@@ -639,11 +682,11 @@ TEST(ATM90E32Measurements, SkipsUnrecoverableEnergyPublicationsAndResumesAccumul
     EXPECT_EQ(publications, 1);
     access.component.update();
     access.delegate.set_register(address, 200);
-    access.delegate.unstable_last_spi();
+    access.delegate.corrupt_read(address);
     access.component.loop();
     EXPECT_FLOAT_EQ(energy.get_state(), 100 * (10.0f / 3200.0f));
     EXPECT_EQ(publications, 1);
-    access.delegate.unstable_last_spi(false);
+    access.delegate.corrupt_read(0xFFFF);
     access.delegate.set_register(address, 50);
     access.component.update();
     access.component.loop();
